@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { BASE_PATH } from "./lib/base-path";
+import { HOST_MODE, centralLoginHref } from "./lib/momorain-host";
 import { parseAuthEnabled } from "./lib/api";
 import { resolveBackendApiBase } from "./lib/backend-runtime-config";
 import { prepareBackendForwardHeaders } from "./lib/backend-forward";
@@ -72,10 +74,20 @@ export function proxy(req: NextRequest): NextResponse {
       return new NextResponse(null, { status: 404 });
     }
     if (pathname === "/login" || pathname === "/register") {
-      const central = new URL("https://momorain.com/login");
-      const next = req.nextUrl.searchParams.get("next");
-      central.searchParams.set("next", next?.startsWith("/deeptutor/") ? next : "/deeptutor/chat");
-      return NextResponse.redirect(central);
+      // 上游的本地登录页在统一账号模式下不用：shared 去主域登录页，host 先到本站后端换授权码。
+      // next 只接受本应用路径，其余一律回聊天页（防开放跳转）
+      const raw = req.nextUrl.searchParams.get("next") || "";
+      const inner = raw.startsWith(BASE_PATH + "/") && !raw.startsWith("//")
+        ? raw.slice(BASE_PATH.length)
+        : raw.startsWith("/") && !raw.startsWith("//") && !BASE_PATH ? raw : "/chat";
+      const href = centralLoginHref(inner);
+      if (HOST_MODE) {
+        // 独立主机：直接转给本站后端的 /api/momorain/login，由它写 state Cookie 并 302 到主域授权页。
+        // 不在这里自己 redirect：Next 中间件要求 Location 是绝对地址，而容器里 Next 看到的是 http，
+        // 拼出来会把用户降成 http（相对地址则直接抛 Invalid URL，实测 500）
+        return NextResponse.rewrite(new URL(href, API_BASE_URL));
+      }
+      return NextResponse.redirect(href);
     }
     // 身份由 FastAPI 查询统一账号；页面可以先展示，付费动作必须经过后端门禁。
     if (!isBackendPath(pathname)) return NextResponse.next();

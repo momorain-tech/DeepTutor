@@ -12,6 +12,7 @@ export function appFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
   if (typeof input === "string") return fetch(withBasePath(input), init);
   return fetch(input, init);
 }
+// 注：appFetch 只用于读（身份、文件预览）。写请求一律走 apiFetch，CSRF 在那里统一补上。
 
 /** 浏览器 location 含前缀，Next router 则接收应用内路径。 */
 export function withoutBasePath(value: string): string {

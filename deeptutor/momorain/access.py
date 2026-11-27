@@ -21,6 +21,8 @@ PROFILE = "momorain"
 class Identity:
     user_id: str
     nickname: str
+    # shared 模式：中央 `session` Cookie；host 模式：本主机的子会话 token（见 host.py）。
+    # 两者都只用来替这个用户向上游证明身份，repr=False 免得被打进日志。
     cookie: str = field(repr=False)
 
 
@@ -177,20 +179,52 @@ def _json(url: str, cookie: str) -> dict[str, Any]:
         raise HTTPException(503, "账号或模型服务暂时不可用，请稍后重试") from exc
 
 
+def _checked_identity(data: dict, cookie: str) -> Identity:
+    uid = str(data.get("userId") or "")
+    # uid 参与磁盘路径，必须在可信登录服务返回后仍检查格式。
+    if not re.fullmatch(r"u_[0-9a-f]{32}", uid):
+        raise HTTPException(503, "登录服务返回异常用户编号")
+    return Identity(uid, str(data.get("nickname") or "momorain 用户"), cookie)
+
+
 def authenticate(cookie: str) -> Identity:
     if not cookie:
         raise HTTPException(401, "请先登录 momorain")
+    from . import host
+
+    if host.is_host():
+        # 独立主机：每次都去 user-login 内网核对子会话（含它挂着的中央会话），不缓存
+        return _checked_identity(host.introspect(cookie), cookie)
     body = _json(
         os.environ.get("MOMORAIN_SESSION_URL", "https://momorain.com/api/auth/session"), cookie
     )
     data = body.get("data") or {}
     if not isinstance(data, dict) or body.get("status") != "ok":
         raise HTTPException(503, "登录服务返回异常")
-    uid = str(data.get("userId") or "")
-    # uid 参与磁盘路径，必须在可信登录服务返回后仍检查格式。
-    if not re.fullmatch(r"u_[0-9a-f]{32}", uid):
-        raise HTTPException(503, "登录服务返回异常用户编号")
-    return Identity(uid, str(data.get("nickname") or "momorain 用户"), cookie)
+    return _checked_identity(data, cookie)
+
+
+def _provision_body(current: Identity) -> dict[str, Any]:
+    """取一次上游 provision 的原始响应体。两种模式只在"怎么证明身份"上不同。"""
+    from . import host
+
+    if not host.is_host():
+        return _json(
+            os.environ.get(
+                "MOMORAIN_PROVISION_URL", "https://momorain.com/one-api/api/momorain/provision"
+            ),
+            current.cookie,
+        )
+    # host 模式：浏览器那条 GET/POST + Cookie 的路走不通（本主机没有中央 Cookie），
+    # 改走 one-api 的后端委托接口：委托凭证 + 子会话，由 one-api 自己再向 user-login 核实。
+    status, body, retry_after = host.delegated_provision(current.cookie)
+    if status == 401:
+        raise HTTPException(401, "请先登录 momorain")
+    if status == 429:
+        raise UpstreamRateLimited(retry_after)
+    if status != 200:
+        raise HTTPException(503, "账号或模型服务暂时不可用，请稍后重试")
+    return body
 
 
 def _fetch_provision(current: Identity) -> dict[str, Any]:
@@ -203,12 +237,7 @@ def _fetch_provision(current: Identity) -> dict[str, Any]:
             return stale
         raise blocked
     try:
-        body = _json(
-            os.environ.get(
-                "MOMORAIN_PROVISION_URL", "https://momorain.com/one-api/api/momorain/provision"
-            ),
-            current.cookie,
-        )
+        body = _provision_body(current)
     except HTTPException as exc:
         if exc.status_code == 401:
             _cache_drop(current.user_id)

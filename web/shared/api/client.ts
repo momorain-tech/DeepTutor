@@ -12,6 +12,7 @@ import {
   requestLogin,
   resolvePrincipal,
 } from "@/lib/momorain-guest";
+import { csrfHeaders } from "@/lib/momorain-host";
 
 export interface RequestOptions extends RequestInit {
   scope?: AppErrorScope;
@@ -78,7 +79,15 @@ async function momorainFetch(input: RequestInfo | URL, init: RequestInit): Promi
       return guestRefusal();
     }
   }
-  const response = await fetch(input, { credentials: "include", ...init });
+  // 独立主机模式：写请求带上 CSRF（只在已确认登录后才有 token；shared 模式是空对象）
+  const csrf = csrfHeaders(method);
+  let finalInit = init;
+  if (Object.keys(csrf).length) {
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
+    for (const [key, value] of Object.entries(csrf)) headers.set(key, value);
+    finalInit = { ...init, headers };
+  }
+  const response = await fetch(input, { credentials: "include", ...finalInit });
   if (response.status === 401 && currentPrincipal() === "user") noteSessionExpired();
   return response;
 }

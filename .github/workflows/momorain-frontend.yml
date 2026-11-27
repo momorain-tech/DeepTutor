@@ -1,6 +1,12 @@
 name: momorain 网页构建
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: "subpath = momorain.com/deeptutor（现网）；root = deptutur.momorain.com 根路径独立主机"
+        type: choice
+        options: [subpath, root]
+        default: subpath
 permissions:
   contents: write
 concurrency:
@@ -26,7 +32,7 @@ jobs:
         working-directory: web
         run: |
           npm run typecheck
-          npx vitest run tests/momorain-base-path.spec.ts tests/momorain-guest.spec.ts tests/momorain-courses.spec.ts tests/course-trial.spec.tsx tests/course-pending-submission.spec.tsx
+          npx vitest run tests/momorain-base-path.spec.ts tests/momorain-host.spec.ts tests/momorain-guest.spec.ts tests/momorain-courses.spec.ts tests/course-trial.spec.tsx tests/course-pending-submission.spec.tsx
       # 官方课程包：格式、引用、受限 Markdown、已发布版本哈希锁。任何一项不过都不发布。
       - uses: actions/setup-python@v5
         with:
@@ -41,18 +47,38 @@ jobs:
         run: |
           if ! command -v google-chrome >/dev/null; then npx playwright install --with-deps chrome; fi
           node scripts/test-login-handoff.cjs
-      - name: 编译固定子路径网页
+      - name: 编译网页（按 variant 固定前缀和登录模式）
         working-directory: web
         env:
           NODE_OPTIONS: --max-old-space-size=4096
-        run: npm run build
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          set -euo pipefail
+          # .env.production 固定的是 /deeptutor 子路径版；root 版用 .env.production.local 覆盖
+          # （Next 先读 .local，已定义的变量不会被后读的文件改掉，空字符串也算已定义）
+          if [ "$VARIANT" = root ]; then
+            printf 'NEXT_PUBLIC_BASE_PATH=\nNEXT_PUBLIC_MOMORAIN_AUTH_MODE=host\n' > .env.production.local
+          fi
+          npm run build
+          # 构建期守卫：前缀和登录模式真的编进去了（读 Next 自己记录的构建配置，比 grep 产物可靠）
+          if [ "$VARIANT" = root ]; then WANT_BASE=""; WANT_MODE=host; else WANT_BASE=/deeptutor; WANT_MODE=shared; fi
+          WANT_BASE="$WANT_BASE" WANT_MODE="$WANT_MODE" node -e '
+            const c = require("./.next/required-server-files.json").config;
+            if (c.basePath !== process.env.WANT_BASE || c.env.NEXT_PUBLIC_MOMORAIN_AUTH_MODE !== process.env.WANT_MODE) {
+              console.error("构建产物与 variant 不符", c.basePath, c.env.NEXT_PUBLIC_MOMORAIN_AUTH_MODE); process.exit(1);
+            }'
+          if [ "$VARIANT" = root ]; then ! grep -q '/deeptutor/_next/' .next/server/app/chat.html; else grep -q '/deeptutor/_next/' .next/server/app/chat.html; fi
       - name: 打包 Linux x64 产物
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG=$(cat deploy/momorain/frontend-version.txt | tr -d '\n')
-          node -e 'require("fs").writeFileSync("web/.next/standalone/frontend-build.json", JSON.stringify({commit: process.env.GITHUB_SHA, basePath: "/deeptutor", platform: process.platform, arch: process.arch}))'
+          if [ "${{ inputs.variant }}" = root ]; then
+            TAG=$(tr -d '\n' < deploy/momorain/frontend-version-root.txt); export BASE=""
+          else
+            TAG=$(tr -d '\n' < deploy/momorain/frontend-version.txt); export BASE="/deeptutor"
+          fi
+          node -e 'require("fs").writeFileSync("web/.next/standalone/frontend-build.json", JSON.stringify({commit: process.env.GITHUB_SHA, basePath: process.env.BASE, variant: "${{ inputs.variant }}", platform: process.platform, arch: process.arch}))'
           tar -czf frontend-linux-x64.tar.gz -C web/.next/standalone .
           sha256sum frontend-linux-x64.tar.gz > frontend-linux-x64.tar.gz.sha256
-          gh release create "$TAG" frontend-linux-x64.tar.gz frontend-linux-x64.tar.gz.sha256 --target "$GITHUB_SHA" --title "$TAG" --notes "momorain /deeptutor Linux x64 前端；已通过类型与路径检查。" --latest=false
+          gh release create "$TAG" frontend-linux-x64.tar.gz frontend-linux-x64.tar.gz.sha256 --target "$GITHUB_SHA" --title "$TAG" --notes "momorain ${{ inputs.variant }} Linux x64 前端；已通过类型与路径检查。" --latest=false

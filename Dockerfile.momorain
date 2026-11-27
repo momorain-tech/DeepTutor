@@ -1,11 +1,25 @@
 # 生产机器只组装已编译前端和锁定的 Python 依赖；前端编译在 GitHub Actions 完成。
+#
+# DEEPTUTOR_WEB_VARIANT 选两种前端产物之一（Dokploy 的 Build Args 里填）：
+#   subpath（默认）momorain.com/deeptutor，读 frontend-version.txt，basePath=/deeptutor —— 现在的线上版
+#   root           deptutur.momorain.com 根路径，读 frontend-version-root.txt，basePath 为空
+# 两种产物的 release tag 不同、互不覆盖，回退时把变量改回 subpath 即可。
+ARG DEEPTUTOR_WEB_VARIANT=subpath
+
 FROM node:22-bookworm-slim AS web
+ARG DEEPTUTOR_WEB_VARIANT
 WORKDIR /build
-COPY deploy/momorain/frontend-version.txt deploy/momorain/download-frontend.mjs ./
-RUN node download-frontend.mjs && mkdir /build/web && tar -xzf frontend.tar.gz -C /build/web \
-    && node -e 'const b=require("/build/web/frontend-build.json"); if(b.basePath!=="/deeptutor" || b.platform!=="linux" || b.arch!=="x64") process.exit(1)'
+COPY deploy/momorain/frontend-version.txt deploy/momorain/frontend-version-root.txt deploy/momorain/download-frontend.mjs ./
+RUN case "$DEEPTUTOR_WEB_VARIANT" in \
+      subpath) expect=/deeptutor ;; \
+      root) expect= ; cp frontend-version-root.txt frontend-version.txt ;; \
+      *) echo "DEEPTUTOR_WEB_VARIANT 只能是 subpath 或 root" >&2; exit 1 ;; \
+    esac \
+    && node download-frontend.mjs && mkdir /build/web && tar -xzf frontend.tar.gz -C /build/web \
+    && EXPECT="$expect" node -e 'const b=require("/build/web/frontend-build.json"); if(b.basePath!==process.env.EXPECT || b.platform!=="linux" || b.arch!=="x64") process.exit(1)'
 
 FROM python:3.12-slim-bookworm AS runtime
+ARG DEEPTUTOR_WEB_VARIANT
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
     NODE_ENV=production MOMORAIN_ENABLED=true \
@@ -33,7 +47,13 @@ COPY pyproject.toml build_metadata.py build_support.py ./
 COPY packages/ ./packages/
 COPY scripts/ ./scripts/
 COPY deploy/momorain/backup.py /app/backup.py
-COPY deploy/momorain/nginx.conf /etc/nginx/nginx.conf
+COPY deploy/momorain/nginx.conf deploy/momorain/nginx-root.conf /tmp/nginx/
+# nginx 的前缀必须和前端产物一致：root 版用不剥前缀的配置。
+# （前缀本身在前端构建时已固化进产物，上面 ENV 里的 NEXT_PUBLIC_BASE_PATH 运行时没有读者。）
+# MOMORAIN_AUTH_MODE（shared/host）和独立主机的凭证在 Dokploy 的 Environment 里配，不写进镜像。
+RUN if [ "$DEEPTUTOR_WEB_VARIANT" = root ]; then cp /tmp/nginx/nginx-root.conf /etc/nginx/nginx.conf; \
+    else cp /tmp/nginx/nginx.conf /etc/nginx/nginx.conf; fi \
+    && rm -rf /tmp/nginx
 COPY deploy/momorain/supervisord.conf /etc/supervisor/conf.d/deeptutor.conf
 RUN mkdir -p /app/data /run/nginx && chmod 700 /app/data
 VOLUME ["/app/data"]
