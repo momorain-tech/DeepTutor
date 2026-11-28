@@ -168,12 +168,25 @@ one-api `MOMORAIN_DELEGATE_CLIENTS` 加 `{"clientId":"deeptutor-path","tokenSha2
 
 - 容器内：uvicorn 用 `--no-access-log`（`supervisord.conf`），访问日志改由 nginx 记，格式 `redacted` 只有
   方法、`$uri`（不含查询串）、状态、字节数、耗时，所以 `/api/momorain/callback?code=…&state=…` 只会留下路径。
-  ⚠️ nginx 的 error_log 在上游出错时仍会带完整请求行；授权码一次性、60 秒过期，风险可接受，不为它关掉错误日志。
+- 故障路径（复审修复 11-28）：nginx 的 error_log 格式改不了，上游连不上、超时、提前断开时会以 error 级别写出完整请求行
+  `request: "GET /api/momorain/callback?code=…&state=…"`。所以回调单独一个精确匹配的 location，这一处
+  `error_log /dev/null emerg`（请求处理不会产生 emerg 级日志）。其余接口的错误日志照常；回调出错时排查看
+  access_log 的状态和 `urt`，以及应用日志（换码失败只记结论，不记码，`tests/momorain/test_host_session.py::test_callback_failures_do_not_log_secrets`）。
+  uvicorn 的 "Exception in ASGI application" 只有调用栈、不带 URL；回调响应带 `Referrer-Policy: no-referrer`，下一页的 Referer 里也没有码。
 - user-login：访问日志不再用 `gin.Default()`，同样只记路径（`routers/accesslog.go`），authorize 的 `state` 和微信回调的授权码不进日志。
+  panic 恢复也换掉了 `gin.Recovery()`（`routers/recovery.go`）：gin 自带的在调试模式和客户端断开时会把请求行和整份请求头（含 Cookie）打出来，
+  新的只记方法、路径、错误和调用栈。公网路由和内网路由（请求体里是会话凭证）都换了。
 - Traefik（Dokploy → Web Server → Traefik 的 Requests 开关）：它的访问日志 `RequestPath` 含查询串，而且无法按路径脱敏。
   **保持关闭**；需要临时打开排查时，在 `traefik.yml` 的 `accessLog` 下加
   `fields: {names: {RequestPath: drop}}`（保留状态、耗时、路由名），排查完关掉。注意 Dokploy 的开关会覆盖手改的 accessLog 配置。
-- 验收：完整跑一次登录后 `docker service logs <服务名> 2>&1 | grep -E 'code=|state='` 应为空。
+  Traefik 自己的错误日志（`log.level` 默认 ERROR）不带请求 URL；**不要**把它调到 DEBUG，DEBUG 会打出请求细节。
+- 隔离环境验收（正常 + 故障各一次，四处日志都看）：
+  1. 正常：完整跑一次登录（DeepTutor 独立主机版 + 微信/短信各一次）。
+  2. 故障：① 回调时让 DeepTutor 后端不可达（`supervisorctl stop backend` 后访问回调，nginx 返回 502）；
+     ② 回调时让 user-login 不可达（换码 503）；③ 访问 authorize 时客户端中途断开（`curl --max-time 0.01`）。
+  3. 检查：`docker service logs <DeepTutor 服务> 2>&1`、`docker service logs <user-login 服务> 2>&1`、Traefik 容器日志
+     （Dokploy → Web Server → Traefik → Logs）分别 `grep -E 'code=|state=|momorain_session=|session='`，都应为空；
+     同时确认 nginx 访问日志里有那几次 502 / 503 的路径、状态和耗时（排查信息还在）。
 
 ### 本地验证记录（2026-11-27）
 

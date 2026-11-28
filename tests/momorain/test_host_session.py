@@ -224,6 +224,28 @@ def test_bad_code_and_unavailable(login):
     assert r.status_code == 503 and host.SESSION_COOKIE not in r.headers.get("set-cookie", "")
 
 
+def test_callback_failures_do_not_log_secrets(login, caplog):
+    """评审修复（11-28）：换码失败、依赖故障这些故障路径，应用日志里也不能出现授权码、state 或会话凭证。
+    （nginx 那一侧见 deploy/momorain/nginx*.conf 回调专用的 location。）"""
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    c = client()
+    q = start_login(c)
+    c.get("/api/momorain/callback", params={"code": "secret-code-1", "state": q["state"]})  # 码无效
+    q2 = start_login(c)
+    login.down = True
+    c.get("/api/momorain/callback", params={"code": "secret-code-2", "state": q2["state"]})  # 依赖故障
+    login.down = False
+    q3 = start_login(c)
+    login.issued["secret-code-3"] = q3["code_challenge"]
+    c.get("/api/momorain/callback", params={"code": "secret-code-3", "state": q3["state"]})  # 成功
+    # 测试里的 TestClient 本身是个 httpx 客户端，它会记"浏览器"发出的完整 URL——那是测试这一侧，不是服务端日志
+    text = "\n".join(r.getMessage() for r in caplog.records if ORIGIN not in r.getMessage())
+    for secret in ("secret-code-1", "secret-code-2", "secret-code-3", q["state"], q2["state"], q3["state"], CHILD):
+        assert secret not in text
+
+
 @pytest.mark.parametrize("bad", ["//evil.com/x", "https://evil.com", "/\\evil.com", "/api/momorain/logout", "chat"])
 def test_next_is_sanitized(login, bad):
     c = client()
