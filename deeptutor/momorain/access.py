@@ -21,6 +21,9 @@ PROFILE = "momorain"
 class Identity:
     user_id: str
     nickname: str
+    # shared 模式：中央 `session` Cookie；central 模式：中央 `__Host-momorain_session`；
+    # host 模式：本主机的子会话 token（见 host.py）。
+    # 两者都只用来替这个用户向上游证明身份，repr=False 免得被打进日志。
     cookie: str = field(repr=False)
 
 
@@ -177,20 +180,57 @@ def _json(url: str, cookie: str) -> dict[str, Any]:
         raise HTTPException(503, "账号或模型服务暂时不可用，请稍后重试") from exc
 
 
-def authenticate(cookie: str) -> Identity:
+def _checked_identity(data: dict, cookie: str) -> Identity:
+    uid = str(data.get("userId") or "")
+    # uid 参与磁盘路径，必须在可信登录服务返回后仍检查格式。
+    if not re.fullmatch(r"u_[0-9a-f]{32}", uid):
+        raise HTTPException(503, "登录服务返回异常用户编号")
+    return Identity(uid, str(data.get("nickname") or "momorain 用户"), cookie)
+
+
+def authenticate(cookie: str, *, write: bool = False, origin: str = "", csrf: str = "") -> Identity:
+    """核对"这是谁"。write/origin/csrf 只在 central 模式有意义：中央 CSRF 只能交给中央判断。"""
     if not cookie:
         raise HTTPException(401, "请先登录 momorain")
+    from . import host
+
+    if host.is_host():
+        # 独立主机：每次都去 user-login 内网核对子会话（含它挂着的中央会话），不缓存
+        return _checked_identity(host.introspect(cookie), cookie)
+    if host.is_central():
+        # 路径版 + 中央 server 模式：每次都去 user-login 内网核对中央会话，不缓存
+        return _checked_identity(host.central_check(cookie, write=write, origin=origin, csrf=csrf), cookie)
     body = _json(
         os.environ.get("MOMORAIN_SESSION_URL", "https://momorain.com/api/auth/session"), cookie
     )
     data = body.get("data") or {}
     if not isinstance(data, dict) or body.get("status") != "ok":
         raise HTTPException(503, "登录服务返回异常")
-    uid = str(data.get("userId") or "")
-    # uid 参与磁盘路径，必须在可信登录服务返回后仍检查格式。
-    if not re.fullmatch(r"u_[0-9a-f]{32}", uid):
-        raise HTTPException(503, "登录服务返回异常用户编号")
-    return Identity(uid, str(data.get("nickname") or "momorain 用户"), cookie)
+    return _checked_identity(data, cookie)
+
+
+def _provision_body(current: Identity) -> dict[str, Any]:
+    """取一次上游 provision 的原始响应体。几种模式只在"怎么证明身份"上不同。"""
+    from . import host
+
+    if not host.uses_delegation():
+        return _json(
+            os.environ.get(
+                "MOMORAIN_PROVISION_URL", "https://momorain.com/one-api/api/momorain/provision"
+            ),
+            current.cookie,
+        )
+    # central / host 模式：走 one-api 的后端委托接口——委托凭证 + 会话，由 one-api 自己再向
+    # user-login 核实。响应只有模型、额度这些元数据，**没有 Key**（评审阻塞项一）：
+    # 调模型时用 host.delegated_key() 现拼的委托凭证，网关每次都回查会话。
+    status, body, retry_after = host.delegated_provision(current.cookie)
+    if status == 401:
+        raise HTTPException(401, "请先登录 momorain")
+    if status == 429:
+        raise UpstreamRateLimited(retry_after)
+    if status != 200:
+        raise HTTPException(503, "账号或模型服务暂时不可用，请稍后重试")
+    return body
 
 
 def _fetch_provision(current: Identity) -> dict[str, Any]:
@@ -203,12 +243,7 @@ def _fetch_provision(current: Identity) -> dict[str, Any]:
             return stale
         raise blocked
     try:
-        body = _json(
-            os.environ.get(
-                "MOMORAIN_PROVISION_URL", "https://momorain.com/one-api/api/momorain/provision"
-            ),
-            current.cookie,
-        )
+        body = _provision_body(current)
     except HTTPException as exc:
         if exc.status_code == 401:
             _cache_drop(current.user_id)
@@ -325,6 +360,20 @@ def resolve_model(selection: Any = None, *, capability: str = "text") -> tuple[d
             if capability == "embedding"
             else "暂无可用的对话模型",
         )
-    if not access.get("key") or not access.get("baseUrl"):
+    if not access.get("baseUrl"):
+        raise HTTPException(503, "模型服务返回不完整的凭证")
+    from . import host
+
+    if host.uses_delegation():
+        # 元数据可以来自缓存，但调用凭证每次按**当前**操作的身份现拼：
+        # 它里面是这个用户此刻的会话，网关拿它回查——会话撤销后，下一次调用就被拒。
+        if access.get("delegated") is not True:
+            # 防的是把 one-api 配回旧接口、又悄悄拿到一把通用 Key 继续用
+            raise HTTPException(503, "模型服务返回了不受支持的凭证")
+        current = identity.get()
+        if current is None:
+            raise HTTPException(401, "请先登录 momorain")
+        return {**access, "key": host.delegated_key(current.cookie)}, model
+    if not access.get("key"):
         raise HTTPException(503, "模型服务返回不完整的凭证")
     return access, model

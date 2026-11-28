@@ -109,6 +109,8 @@ const nextConfig = {
   env: {
     NEXT_PUBLIC_BASE_PATH: process.env.NEXT_PUBLIC_BASE_PATH || "",
     NEXT_PUBLIC_MOMORAIN_ENABLED: process.env.NEXT_PUBLIC_MOMORAIN_ENABLED || "false",
+    // shared = 挂在 momorain.com/deeptutor 下；host = 独立主机 deptutur.momorain.com（lib/momorain-host.ts）
+    NEXT_PUBLIC_MOMORAIN_AUTH_MODE: process.env.NEXT_PUBLIC_MOMORAIN_AUTH_MODE || "shared",
     NEXT_PUBLIC_APP_VERSION: APP_VERSION,
     NEXT_PUBLIC_API_BASE,
     NEXT_PUBLIC_AUTH_ENABLED,

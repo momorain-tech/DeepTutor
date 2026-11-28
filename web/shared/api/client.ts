@@ -12,6 +12,7 @@ import {
   requestLogin,
   resolvePrincipal,
 } from "@/lib/momorain-guest";
+import { AuthUnavailableError, HOST_MODE, csrfHeaders, resetCsrf } from "@/lib/momorain-host";
 
 export interface RequestOptions extends RequestInit {
   scope?: AppErrorScope;
@@ -78,9 +79,46 @@ async function momorainFetch(input: RequestInfo | URL, init: RequestInit): Promi
       return guestRefusal();
     }
   }
-  const response = await fetch(input, { credentials: "include", ...init });
+  let response = await sendWithCsrf(input, init, method);
+  // CSRF 过期（例如中央刚从 legacy 切到 server、或会话轮换）：重新取一次再发一次。
+  // 只在能确定"服务端没执行"时重发：403 csrf_invalid 是在进路由之前返回的；
+  // 请求体还要能再读一次（流式 body 读过就没了，不重发）。
+  if (response.status === 403 && method !== "GET" && method !== "HEAD" && replayable(input, init)) {
+    const code = await response.clone().json().then((b) => b?.code, () => undefined);
+    if (code === "csrf_invalid") {
+      resetCsrf();
+      if (HOST_MODE) await resolvePrincipal(true); // host 的 token 随登录状态下发
+      response = await sendWithCsrf(input, init, method);
+    }
+  }
   if (response.status === 401 && currentPrincipal() === "user") noteSessionExpired();
   return response;
+}
+
+async function sendWithCsrf(input: RequestInfo | URL, init: RequestInit, method: string): Promise<Response> {
+  let csrf: Record<string, string>;
+  try {
+    csrf = await csrfHeaders(method);
+  } catch (error) {
+    if (!(error instanceof AuthUnavailableError)) throw error;
+    // 认证服务不可用：不发这个写请求（绝不在不带 CSRF 的情况下"先试试"）
+    return new Response(JSON.stringify({ detail: error.message, code: "auth_unavailable" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  let finalInit = init;
+  if (Object.keys(csrf).length) {
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
+    for (const [key, value] of Object.entries(csrf)) headers.set(key, value);
+    finalInit = { ...init, headers };
+  }
+  return fetch(input, { credentials: "include", ...finalInit });
+}
+
+function replayable(input: RequestInfo | URL, init: RequestInit): boolean {
+  if (init.body === undefined || init.body === null) return !(input instanceof Request && input.body);
+  return !(typeof ReadableStream !== "undefined" && init.body instanceof ReadableStream);
 }
 
 function correlationId(response: Response): string | undefined {

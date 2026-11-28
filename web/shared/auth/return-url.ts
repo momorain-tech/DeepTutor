@@ -1,3 +1,5 @@
+import { BASE_PATH, withoutBasePath } from "@/lib/base-path";
+import { centralLoginHref } from "@/lib/momorain-host";
 const RETURN_URL_BASE = "https://deeptutor.invalid";
 
 export interface BrowserLocationParts {
@@ -49,9 +51,9 @@ export function loginHref(returnPath: string): string {
     next: normalizeInternalReturnPath(returnPath),
   });
   if (process.env.NEXT_PUBLIC_MOMORAIN_ENABLED === "true") {
-    const target = normalizeInternalReturnPath(returnPath, "/deeptutor/chat");
-    const next = target.startsWith("/deeptutor/") ? target : "/deeptutor" + target;
-    return `https://momorain.com/login?${new URLSearchParams({ next }).toString()}`;
+    // 统一登录：shared 模式去主域登录页、host 模式先到本站后端换授权码（lib/momorain-host.ts）。
+    // returnPath 可能带着浏览器里的 basePath，先去掉，由 centralLoginHref 统一补
+    return centralLoginHref(withoutBasePath(normalizeInternalReturnPath(returnPath, BASE_PATH + "/chat")));
   }
   return `/login?${query.toString()}`;
 }

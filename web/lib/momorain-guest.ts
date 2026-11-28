@@ -15,6 +15,7 @@
  * 碰注定被拒的接口，并把登录提示放到用户真正动手的那一刻。
  */
 import { BASE_PATH } from "./base-path";
+import { noteCsrfToken } from "./momorain-host";
 
 export const MOMORAIN_ENABLED = process.env.NEXT_PUBLIC_MOMORAIN_ENABLED === "true";
 
@@ -72,9 +73,11 @@ export function subscribePrincipal(listener: () => void): () => void {
 
 /** lib/auth.ts 每拿到一次登录状态就同步过来，保证两边对「是谁」的判断一致。 */
 export function notePrincipalFromStatus(
-  status: { enabled?: boolean; authenticated?: boolean; user_id?: string } | null,
+  status: { enabled?: boolean; authenticated?: boolean; user_id?: string; csrf_token?: string } | null,
 ): void {
   if (!MOMORAIN_ENABLED || !status) return;
+  // 独立主机模式下，写请求要带的 CSRF token 跟着登录状态一起下发（见 lib/momorain-host.ts）
+  noteCsrfToken(status.authenticated ? status.csrf_token : null);
   const next: Principal = status.authenticated ? "user" : "guest";
   if (next === "guest" && principal === "user") {
     noteSessionExpired();

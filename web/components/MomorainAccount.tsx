@@ -16,9 +16,10 @@
  * （收起的图标栏、展开的侧栏、手机抽屉），但请求只该发一次。
  */
 
-import { appFetch } from "@/lib/base-path";
+import { BASE_PATH, appFetch } from "@/lib/base-path";
+import { ACCOUNT_URL, HOST_MODE, SESSION_PATH, hostLogout } from "@/lib/momorain-host";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { LogIn, Wallet } from "lucide-react";
+import { LogIn, LogOut, Wallet } from "lucide-react";
 import { apiFetch, apiUrl } from "@/lib/api";
 import { loginHref } from "@/shared/auth/return-url";
 import { UserAvatar } from "@/components/UserAvatar";
@@ -31,7 +32,6 @@ import {
   type LoginReason,
 } from "@/lib/momorain-guest";
 
-const ACCOUNT_URL = "https://momorain.com/account";
 
 type Account = { nickname: string; userId: string };
 type Access = { ready: boolean; reason?: string; quota?: { display?: string }; topupUrl?: string; consoleUrl?: string };
@@ -61,7 +61,7 @@ function useAccountState() {
 }
 
 function currentLoginHref(): string {
-  return loginHref(typeof window === "undefined" ? "/deeptutor/chat" : window.location.pathname + window.location.search);
+  return loginHref(typeof window === "undefined" ? BASE_PATH + "/chat" : window.location.pathname + window.location.search);
 }
 
 /** 点「登录」：先让输入框把草稿存好（见 lib/momorain-guest.ts 的 goToLogin），再跳统一登录页。 */
@@ -78,8 +78,9 @@ export function MomorainSession() {
     let alive = true;
     const refresh = async () => {
       try {
-        // 必须访问站点根，让 user-login 给 Cookie 滑动续期。
-        const response = await appFetch("/api/auth/session", { cache: "no-store" });
+        // shared：访问站点根，让 user-login 给 Cookie 滑动续期；
+        // host：问本站后端，它每次都去 user-login 内网核对子会话（顺带续期）。
+        const response = await appFetch(SESSION_PATH, { cache: "no-store" });
         if (!alive) return;
         if (response.status === 401) {
           // 原来登录着、现在 401：登录过期了。不直接刷新整页（没保存的输入会丢），
@@ -194,6 +195,7 @@ export function MomorainAccountItem({ collapsed = false }: { collapsed?: boolean
         <Wallet size={16} strokeWidth={1.6} className="shrink-0" />
         <span className="truncate">{balance}</span>
       </a>
+      {HOST_MODE && <HostLogoutRow />}
     </>
   );
 }
@@ -245,4 +247,29 @@ function LoginPrompt({ reason, onClose }: { reason: LoginReason; onClose: () => 
       </div>
     </div>
   </div>;
+}
+
+/**
+ * 独立主机模式才有：退出 DeepTutor（只撤销本站的会话，主站账号仍登录着）。
+ * shared 模式没有这一行——那时退出在全站账号中心做，本站没有自己的会话。
+ */
+function HostLogoutRow() {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const onClick = async () => {
+    setBusy(true);
+    try {
+      // 服务端撤销成功才刷新；失败就留在原地提示，不假装已经退出
+      if (await hostLogout()) { window.location.reload(); return; }
+      setFailed(true);
+    } catch { setFailed(true); }
+    setBusy(false);
+  };
+  return (
+    <button type="button" className={ROW} onClick={() => void onClick()} disabled={busy}
+      title="只退出 DeepTutor；momorain 账号的其他站点不受影响">
+      <LogOut size={16} strokeWidth={1.6} className="shrink-0" />
+      <span className="truncate">{failed ? "退出失败，请稍后再试" : "退出 DeepTutor"}</span>
+    </button>
+  );
 }
