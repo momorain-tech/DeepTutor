@@ -22,6 +22,7 @@ from deeptutor.momorain.middleware import MomorainMiddleware
 ORIGIN = "https://deptutur.momorain.com"
 A = "u_" + "a" * 32
 CHILD = "C" * 43  # 一个格式合法的子会话 token
+DELEGATE = "d" * 40  # 委托凭证（≥32 字符、不含 "."）
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +36,7 @@ def sandbox(monkeypatch, tmp_path):
         "MOMORAIN_AUTHORIZE_URL": "https://momorain.com/api/auth/oauth/authorize",
         "MOMORAIN_OAUTH_URL": "http://user-login:8100",
         "MOMORAIN_DELEGATED_PROVISION_URL": "http://one-api:3000/one-api/api/momorain/provision/delegated",
-        "MOMORAIN_DELEGATE_TOKEN": "delegate-token",
+        "MOMORAIN_DELEGATE_TOKEN": DELEGATE,
         "MOMORAIN_CSRF_KEY": "k" * 40,
     }
     for k, v in env.items():
@@ -143,6 +144,8 @@ def csrf():
         ("MOMORAIN_CLIENT_TOKEN", ""),
         ("MOMORAIN_DELEGATE_TOKEN", "client-token"),
         ("MOMORAIN_CSRF_KEY", "short"),
+        ("MOMORAIN_DELEGATE_TOKEN", "short"),
+        ("MOMORAIN_DELEGATE_TOKEN", "x" * 20 + "." + "y" * 20),
         ("MOMORAIN_AUTH_MODE", "hots"),
     ],
 )
@@ -324,7 +327,7 @@ def test_provision_uses_delegated_endpoint(login, monkeypatch):
 
     def fake_delegated(token):
         seen.append(token)
-        return 200, {"success": True, "data": {"ready": True, "key": "sk-alice", "baseUrl": "x", "modelInfos": []}}, 0.0
+        return 200, {"success": True, "data": {"ready": True, "delegated": True, "baseUrl": "x", "modelInfos": []}}, 0.0
 
     monkeypatch.setattr(host, "delegated_provision", fake_delegated)
     monkeypatch.setattr(access, "_json", lambda *a: (_ for _ in ()).throw(AssertionError("host 模式不应走浏览器 provision")))
@@ -351,3 +354,38 @@ def test_provision_revoked_and_rate_limited(login, monkeypatch):
     assert c.get("/api/momorain/access").status_code == 503
     assert c.get("/api/momorain/access").status_code == 503
     assert len(calls) == 1  # 冷却期内不再打上游
+
+
+# ── 委托调用凭证（评审阻塞项一）───────────────────────────────────────────
+
+
+def _resolve_as(user_cookie: str, data: dict):
+    from deeptutor.services.config.provider_runtime import resolve_llm_runtime_config
+
+    token = access.identity.set(access.Identity(A, "alice", user_cookie))
+    op = access.operation_access.set(data)
+    try:
+        return resolve_llm_runtime_config()
+    finally:
+        access.operation_access.reset(op)
+        access.identity.reset(token)
+
+
+META = {"ready": True, "delegated": True, "baseUrl": "https://momorain.com/one-api",
+        "modelInfos": [{"id": "deepseek-chat", "capabilities": ["text"]}]}
+
+
+def test_model_call_uses_session_bound_delegated_key():
+    cfg = _resolve_as(CHILD, META)
+    # 不是一把存库的 Key：里面是这个用户此刻的子会话，网关每次调用都拿它回查
+    assert cfg.api_key == f"mdg1.{DELEGATE}.{CHILD}"
+    assert cfg.base_url == "https://momorain.com/one-api/v1" and cfg.model == "deepseek-chat"
+    # 元数据可以共用缓存，凭证按当前身份现拼：换个会话就是另一串
+    assert _resolve_as("D" * 43, META).api_key.endswith("." + "D" * 43)
+
+
+def test_refuses_general_key_in_delegated_modes():
+    # one-api 被配回旧接口、返回了通用 Key：宁可报错也不拿它去调用
+    with pytest.raises(access.HTTPException) as exc:
+        _resolve_as(CHILD, {**{k: v for k, v in META.items() if k != "delegated"}, "key": "sk-forever"})
+    assert exc.value.status_code == 503

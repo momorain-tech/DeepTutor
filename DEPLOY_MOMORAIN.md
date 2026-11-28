@@ -69,7 +69,10 @@ MOMORAIN_PROVISION_URL=https://momorain.com/one-api/api/momorain/provision
 写进本主机的 `__Host-deeptutor_session`（Secure、HttpOnly、无 Domain）。每个请求都向 user-login 内网核对，
 中央退出 / 退出全部设备 / 封禁后下一个请求就 401；已连着的 WebSocket 每收到一条新指令都重新核对，失效即关闭（4401；依赖故障 1013）。
 写请求要求精确 Origin + `X-CSRF-Token`（HMAC 派生自本主机会话，页面从 `/api/auth/status` 的 `csrf_token` 读）。
-模型 key 由后端拿子会话调 one-api 的 `POST /api/momorain/provision/delegated` 取，不经过浏览器，计费仍落在同一用户的 one-api 账号。
+模型调用走 one-api 的**委托授权**（评审阻塞项一）：后端拿子会话调 `POST /api/momorain/provision/delegated` 只取模型、额度这些元数据，
+**拿不到任何 Key**；每次调模型时用现拼的 `mdg1.<委托凭证>.<子会话>` 作为 Bearer，one-api 网关每一次都回 user-login 核对会话——
+退出、退出全部设备、封禁、只退出 DeepTutor 之后，同一串凭证下一次调用就 401，不会再产生账单。
+计费落在同一用户的 one-api 账号，日志里的令牌名是 `momorain-delegated:deptutur`。
 重连重发同一 `client_submission_id` 时，上游的回合去重会返回已接受的回合，不会重复调用模型。
 
 | 位置 | 内容 |
@@ -81,7 +84,7 @@ MOMORAIN_PROVISION_URL=https://momorain.com/one-api/api/momorain/provision
 | `deploy/momorain/nginx-root.conf` | 根路径版 nginx：`/(api|ws|files|outputs)` 原样转 FastAPI，其余给 Next |
 | `Dockerfile.momorain` | Build Arg `DEEPTUTOR_WEB_VARIANT=subpath|root` 选前端产物和 nginx 配置 |
 | `.github/workflows/momorain-frontend.yml` | 输入 `variant`；root 用 `.env.production.local` 覆盖为空前缀 + host 模式，并按构建配置做守卫 |
-| `tests/momorain/test_host_session.py`、`web/tests/momorain-host.spec.ts` | host 模式后端 26 项、前端 4 项 |
+| `tests/momorain/test_host_session.py`、`tests/momorain/test_central_session.py`、`web/tests/momorain-host.spec.ts` | host 模式后端 30 项、central 模式 16 项、前端 9 项 |
 
 ### 首次部署时在 Dokploy 上填写（新建一个应用，不要改原来的 /deeptutor 应用）
 
@@ -103,9 +106,12 @@ MOMORAIN_CLIENT_TOKEN=<openssl rand -base64 32；SHA-256 登记到 user-login OA
 MOMORAIN_AUTHORIZE_URL=https://momorain.com/api/auth/oauth/authorize
 MOMORAIN_OAUTH_URL=http://<user-login 服务名>:<INTERNAL_PORT>
 MOMORAIN_DELEGATED_PROVISION_URL=http://<one-api 服务名>:3000/one-api/api/momorain/provision/delegated
-MOMORAIN_DELEGATE_TOKEN=<另一个随机值；SHA-256 登记到 one-api MOMORAIN_DELEGATE_CLIENTS>
+MOMORAIN_DELEGATE_TOKEN=<另一个随机值，≥32 字符且不含 "."；SHA-256 登记到 one-api MOMORAIN_DELEGATE_CLIENTS>
 MOMORAIN_CSRF_KEY=<openssl rand -base64 32>
 ```
+
+one-api 侧登记（`models` 必填，只写 DeepTutor 真正要用的对话模型和向量模型）：
+`MOMORAIN_DELEGATE_CLIENTS=[{"clientId":"deptutur","tokenSha256":"<hex>","models":["<对话模型>","bge-m3"]}]`。
 
 缺任何一项，FastAPI 启动即失败（容器不健康），不会带着半套配置对外服务。user-login 侧：`OAUTH_CLIENTS` 登记
 `{"clientId":"deptutur","redirectUri":"https://deptutur.momorain.com/api/momorain/callback"}`，one-api 的 `INTERNAL_AUTH_CLIENTS` 条目加 `introspect` 模式。
@@ -119,6 +125,56 @@ MOMORAIN_CSRF_KEY=<openssl rand -base64 32>
    用户目录按 momorain userId 存放，两种形态下 userId 相同，旧会话和资料原样可读。
 4. 最后才把 `/deeptutor` 旧址改成跳转。回退：停新应用、把卷挂回原应用、重新部署原 `/deeptutor` 镜像。
 
+### 回退目标：支持中央新会话的 `/deeptutor` 镜像（评审阻塞项二）
+
+中央一切到 `SESSION_MODE=server`，旧父域 `session` Cookie 就没了，**现在线上的 `/deeptutor` 镜像（shared 模式）登录不了**。
+所以回退目标不是"原来那个镜像"，而是同一份代码的 `MOMORAIN_AUTH_MODE=central`：
+
+- 仍是子路径版（Build Arg 不填 / `DEEPTUTOR_WEB_VARIANT=subpath`），前端产物 `momorain-web-20261127-1`（`frontend-version.txt`）。
+  这个前端在运行时自己判断中央模式（问主域 `/api/auth/csrf`：404=legacy，200=server，legacy 的结论只信 60 秒），
+  所以**同一个镜像**在 legacy 中央下跑 `shared`、在 server 中央下跑 `central`，只改环境变量。
+- 读 `__Host-momorain_session`（同名出现两次就都不信），每个请求交给 user-login 内网 `/internal/auth/check`：
+  读请求和 WS 用 read 模式；写请求要求精确 Origin（`https://momorain.com`，缺了也拒绝）并把 `X-CSRF-Token` 原样交给中央按 write 模式判断，
+  CSRF 不对回 `403 {"code":"csrf_invalid"}`，前端重新取一次再重发（这个 403 在进路由之前返回，重发不会做两次）。
+  已连着的 WS 每条新指令都重新核对，失效关闭 4401。
+- 模型同样走委托授权，调用方是单独登记的 `deeptutor-path`（`session=central`），账单令牌名 `momorain-delegated:deeptutor-path`。
+  用户 ID、`data/users/<userId>` 存储目录、额度都和独立主机版相同，同一份卷两边都能读。
+
+**在原 `/deeptutor` 应用的 Environment 页改成**（Domain、Volume、Build Args 都不动）：
+
+```text
+MOMORAIN_ENABLED=true
+MOMORAIN_AUTH_MODE=central
+MOMORAIN_PUBLIC_ORIGIN=https://momorain.com
+SESSION_AUTH_CHECK_URL=http://<user-login 服务名>:<INTERNAL_PORT>/internal/auth/check
+AUTH_SERVICE_TOKEN=<openssl rand -base64 32；SHA-256 登记到 user-login INTERNAL_AUTH_CLIENTS>
+MOMORAIN_DELEGATED_PROVISION_URL=http://<one-api 服务名>:3000/one-api/api/momorain/provision/delegated
+MOMORAIN_DELEGATE_TOKEN=<又一个随机值，≥32 字符不含 "."；不能和 AUTH_SERVICE_TOKEN 相同>
+```
+
+user-login `INTERNAL_AUTH_CLIENTS` 加 `{"name":"deeptutor","tokenSha256":"<hex>","origins":["https://momorain.com"],"modes":["read","write"]}`；
+one-api `MOMORAIN_DELEGATE_CLIENTS` 加 `{"clientId":"deeptutor-path","tokenSha256":"<hex>","session":"central","models":[…]}`。
+缺任何一项 FastAPI 启动即失败。
+
+**回退演练**（用生产数据结构的备份副本，全程保持中央 `SESSION_MODE=server`）：
+
+1. 停独立主机应用（stop-first，确认 `docker service ps` 里没有运行中的任务），对卷做 SQLite online backup；
+2. 把卷挂回原 `/deeptutor` 应用，按上面改环境变量后部署；同一卷同一时间只有一个写入实例（卷锁也会拒绝第二个）；
+3. 两个测试账号分别登录：读原有资料和历史会话、完成一次模型调用并在 one-api 日志核对令牌名和扣费、互相读对方会话应 404、
+   WS 断开重连重发不重复扣费、主站退出后旧页面的下一条指令被关闭；
+4. 记录：部署的镜像 commit、前端 tag、卷名、切换前后的备份文件名。
+
+### 日志里不留登录凭证（同批修复）
+
+- 容器内：uvicorn 用 `--no-access-log`（`supervisord.conf`），访问日志改由 nginx 记，格式 `redacted` 只有
+  方法、`$uri`（不含查询串）、状态、字节数、耗时，所以 `/api/momorain/callback?code=…&state=…` 只会留下路径。
+  ⚠️ nginx 的 error_log 在上游出错时仍会带完整请求行；授权码一次性、60 秒过期，风险可接受，不为它关掉错误日志。
+- user-login：访问日志不再用 `gin.Default()`，同样只记路径（`routers/accesslog.go`），authorize 的 `state` 和微信回调的授权码不进日志。
+- Traefik（Dokploy → Web Server → Traefik 的 Requests 开关）：它的访问日志 `RequestPath` 含查询串，而且无法按路径脱敏。
+  **保持关闭**；需要临时打开排查时，在 `traefik.yml` 的 `accessLog` 下加
+  `fields: {names: {RequestPath: drop}}`（保留状态、耗时、路由名），排查完关掉。注意 Dokploy 的开关会覆盖手改的 accessLog 配置。
+- 验收：完整跑一次登录后 `docker service logs <服务名> 2>&1 | grep -E 'code=|state='` 应为空。
+
 ### 本地验证记录（2026-11-27）
 
 真实 user-login（server + SESSION_DEV）+ 真实 one-api（委托接口）+ 真实 DeepTutor 后端（host + MOMORAIN_HOST_DEV），两个真实手机号短信账号：
@@ -127,6 +183,19 @@ MOMORAIN_CSRF_KEY=<openssl rand -base64 32>
 alice 在主站退出后 DeepTutor 身份与取凭证均 401、bob 不受影响。root 与 subpath 两种前端各构建一次：根路径首页、深层页面、静态资源 200，
 `/login` 经后端到授权页；subpath 版登录仍去主域、前缀不变。真实 Chrome 草稿回归通过。
 ⚠️ 未验证：HTTPS 下的 `__Host-` Cookie、Docker 镜像实际构建、生产 MySQL 迁移、真实数据卷与两个线上测试账号的资料读取、真实模型调用计费。
+
+**评审修复后的复测（2026-11-27 晚）**：真实 user-login（server）+ 真实 one-api（委托网关，SQLite，渠道指向本机假上游并配了价格）+
+真实 DeepTutor + 真实 WS 回合，多个短信账号：
+- host：alice、bob 各一个回合，各扣 2 次 × 180（与渠道价一致），日志令牌名 `momorain-delegated:deptutur`、用户各自分开；委托 provision 无 Key。
+- 记录 alice 退出前的 `mdg1.…` 凭证：退出前直调 200；中央退出后对话、向量都 401 `session_invalid`，DeepTutor 发起回合被拒，**新增账单 0、上游调用 0**；
+  bob 照常可用，拿去调图片接口 403 `capability_denied`。退出全部设备、只退出 DeepTutor（中央会话仍 200）、封禁（epoch+状态）后同样 401。
+- user-login 停掉：网关 503 `auth_unavailable`、DeepTutor 取凭证 503、回合被拒、上游 0 调用；恢复后同一凭证恢复可用。
+- WS 重发同一 `client_submission_id`：返回同一回合，上游 0 新调用。
+- 回退：停 host 实例后在**同一数据目录**起 central：alice、bob 的 userId 与 host 下相同，各自看到原来的历史会话，读对方会话 404；
+  写请求 无 Origin / 恶意子域 403、缺 CSRF / 他人 CSRF 403 `csrf_invalid`、正确 200；回合计费令牌 `momorain-delegated:deeptutor-path`；
+  重发不重复扣费；已连着的 WS 中途中央退出，下一条指令连接以 4401 关闭、上游 0 调用；退出前的 central 委托凭证 401。
+- 日志：完整登录后 user-login / one-api / DeepTutor 日志里 `state=`、`code=`、子会话、中央会话均 0 处（修复前 user-login 的 authorize 行带 `state`）。
+  本机没有 nginx 和 Docker，nginx 的 `redacted` 日志格式未实际跑过。
 
 容器内 nginx 监听 3000，Next 监听 127.0.0.1:3001，FastAPI 监听 127.0.0.1:8001。nginx 保留页面前缀，只对内部 API / WS 转发剥一次 `/deeptutor`，关闭上传和流式响应缓冲。前端在 `.github/workflows/momorain-frontend.yml` 中由 GitHub Actions 进行类型检查、路径测试和构建，再发布 Linux x64 压缩包及 SHA256。服务器 Dockerfile 只下载 `deploy/momorain/frontend-version.txt` 指定的版本并验校验值，完全不在生产机器编译 Next。Python 使用 `requirements/momorain-linux.lock`，不在服务器重复解析整棵依赖图。阶段之间串行，运行内存限制不等于 Docker 构建限制，仍不要同时启动多个首次构建。
 

@@ -6,8 +6,11 @@
 - 已登录：按用户安装身份后进入原路由；路由层的 require_auth 和回合入口的 provision
   还各自再查一次身份，这里放错了也不会直接漏到管理员目录或付费调用。
 
-两种部署形态（MOMORAIN_AUTH_MODE，见 host.py）：
+三种部署形态（MOMORAIN_AUTH_MODE，见 host.py）：
 - shared（默认，现在的 momorain.com/deeptutor）：读中央 `session` Cookie，行为不变。
+- central（momorain.com/deeptutor，中央已切 SESSION_MODE=server）：读 `__Host-momorain_session`，
+  每个请求交给 user-login 内网 /internal/auth/check；写请求必须带精确 Origin + 中央 CSRF
+  （页面从主域 /api/auth/csrf 取），WebSocket 必须带精确 Origin，并像 host 模式一样逐条指令重新核对。
 - host（deptutur.momorain.com）：读本主机的 `__Host-deeptutor_session`，每个请求都去 user-login
   内网核对；写请求必须带精确 Origin + CSRF，WebSocket 必须带精确 Origin，
   已建立的 WebSocket 每收到一条新指令都重新核对一次身份——退出或封禁后，
@@ -133,7 +136,7 @@ async def _host_route(scope, send, path: str, headers: dict) -> None:
     return await _raw_response(send, 405, _headers_out(), {"detail": "Method Not Allowed"})
 
 
-def _reauth_on_receive(receive, send, token: str):
+def _reauth_on_receive(receive, send, token: str, origin: str = ""):
     """包一层 WebSocket 的 receive：每收到一条浏览器指令，先重新核对身份再交给原路由。
 
     握手时校验过一次不够：用户在别处退出、被封禁后，已经连着的页面还能继续发「开始回合」。
@@ -145,7 +148,7 @@ def _reauth_on_receive(receive, send, token: str):
         message = await receive()
         if message.get("type") == "websocket.receive":
             try:
-                await asyncio.to_thread(authenticate, token)
+                await asyncio.to_thread(authenticate, token, origin=origin)
             except HTTPException as exc:
                 code = 4401 if exc.status_code == 401 else 1013
                 await send({"type": "websocket.close", "code": code})
@@ -169,10 +172,16 @@ class MomorainMiddleware:
             return await self.app(scope, receive, send)
         headers = dict(scope.get("headers", []))
         host_mode = host.is_host()
+        central_mode = host.is_central()
+        # 两种"严格"模式（中央会话不再是父域 Cookie）：缺 Origin 也拒绝、每条 WS 指令都重新核对
+        strict = host_mode or central_mode
         if host_mode and scope["type"] == "http" and path in HOST_ROUTES:
             return await _host_route(scope, send, path, headers)
         if host_mode:
             token = host.unique_cookie(headers.get(b"cookie", b""), host.session_cookie_name())
+        elif central_mode:
+            # 同名 Cookie 出现两次就都不信（防客户子域塞一个同名的进来）
+            token = host.unique_cookie(headers.get(b"cookie", b""), host.central_cookie_name())
         else:
             cookie = SimpleCookie()
             try:
@@ -191,13 +200,23 @@ class MomorainMiddleware:
             if host_mode and is_write and not host.origin_ok(origin):
                 # host 模式更严：缺 Origin 也拒绝。客户子域对本主机是"同站"，只能靠精确 Origin 区分
                 raise HTTPException(403, "不允许跨站请求")
-            if not host_mode and origin and is_write:
+            if central_mode and is_write and not host.central_origin_ok(origin):
+                raise HTTPException(403, "不允许跨站请求")
+            if not strict and origin and is_write:
                 if origin.rstrip("/") != os.environ.get(
                     "MOMORAIN_PUBLIC_ORIGIN", "https://momorain.com"
                 ).rstrip("/"):
                     raise HTTPException(403, "不允许跨站请求")
+            http_write = scope["type"] == "http" and is_write
             try:
-                user = await asyncio.to_thread(authenticate, token)
+                # central 模式的 HTTP 写请求：Origin + 中央 CSRF 原样交给 user-login 判断（write 模式）
+                user = await asyncio.to_thread(
+                    authenticate,
+                    token,
+                    write=http_write,
+                    origin=origin,
+                    csrf=headers.get(host.CSRF_HEADER, b"").decode("latin-1"),
+                )
             except HTTPException as exc:
                 # 未登录（没 Cookie 或 Cookie 已失效）：只有白名单里的公共只读接口有回应，
                 # 由 guest.py 单独作答、不进原路由——原路由缺身份时会回退到本地管理员。
@@ -235,6 +254,13 @@ class MomorainMiddleware:
 
             user_token = set_current_user(user_from_token_payload(payload))
         except HTTPException as exc:
+            if isinstance(exc, host.CsrfRejected) and scope["type"] == "http":
+                # 带 code：前端据此重新取一次中央 CSRF 再重发（路由还没执行，重发不会做两次）
+                return await JSONResponse(
+                    {"detail": exc.detail, "code": "csrf_invalid"},
+                    status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )(scope, receive, send)
             if scope["type"] == "websocket":
                 return await send(
                     {
@@ -291,8 +317,8 @@ class MomorainMiddleware:
                     },
                     headers={"Cache-Control": "no-store"},
                 )(scope, receive, send)
-            if host_mode and scope["type"] == "websocket":
-                receive = _reauth_on_receive(receive, send, token)
+            if strict and scope["type"] == "websocket":
+                receive = _reauth_on_receive(receive, send, token, origin)
             await self.app(scope, receive, send)
         except HTTPException as exc:
             # 中间件内部的 provision 异常也需要成为 HTTP 响应，而不是变成 500。

@@ -48,15 +48,31 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def mode() -> str:
-    """shared = 原来挂在 momorain.com/deeptutor 下、共用中央 Cookie；host = 独立主机。"""
+    """三种部署形态：
+
+    - shared：原来挂在 momorain.com/deeptutor 下，读中央旧式 ``session`` Cookie（中央 legacy 模式）。
+    - central：同样挂在 momorain.com/deeptutor 下，但中央已切到 ``SESSION_MODE=server``：
+      读 ``__Host-momorain_session``，交给 user-login 内网 ``/internal/auth/check`` 核对，
+      写请求带中央 CSRF。这是独立主机版上线后的**回退目标**（评审阻塞项二）。
+    - host：独立主机（deptutur.momorain.com），见本文件顶部。
+    """
     value = os.environ.get("MOMORAIN_AUTH_MODE", "shared")
-    if value not in {"shared", "host"}:
-        raise RuntimeError(f"MOMORAIN_AUTH_MODE={value!r} 无效，只能是 shared 或 host")
+    if value not in {"shared", "central", "host"}:
+        raise RuntimeError(f"MOMORAIN_AUTH_MODE={value!r} 无效，只能是 shared、central 或 host")
     return value
 
 
 def is_host() -> bool:
     return mode() == "host"
+
+
+def is_central() -> bool:
+    return mode() == "central"
+
+
+def uses_delegation() -> bool:
+    """模型调用走 one-api 委托授权（每次调用网关都回查会话），不再拿用户的通用 Key。"""
+    return mode() in {"central", "host"}
 
 
 def _dev() -> bool:
@@ -84,8 +100,22 @@ def _env(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+# 委托凭证会拼进 "mdg1.<凭证>.<会话>"，所以只允许不含 "." 的字符
+_DELEGATE_TOKEN_RE = re.compile(r"[A-Za-z0-9_+/=-]{32,}")
+
+
+def _validate_delegation() -> None:
+    for name in ("MOMORAIN_DELEGATED_PROVISION_URL", "MOMORAIN_DELEGATE_TOKEN"):
+        if not _env(name):
+            raise RuntimeError(f"{mode()} 模式必须配置 {name}")
+    if not _DELEGATE_TOKEN_RE.fullmatch(_env("MOMORAIN_DELEGATE_TOKEN")):
+        raise RuntimeError("MOMORAIN_DELEGATE_TOKEN 至少 32 字符且不能含 '.'（openssl rand -base64 32）")
+
+
 def validate_config() -> None:
-    """host 模式的启动自检：缺一项就拒绝启动，不带着半套配置对外服务。"""
+    """central / host 模式的启动自检：缺一项就拒绝启动，不带着半套配置对外服务。"""
+    if is_central():
+        return _validate_central()
     if not is_host():
         return
     origin = public_origin()
@@ -101,11 +131,10 @@ def validate_config() -> None:
         "MOMORAIN_CLIENT_TOKEN",
         "MOMORAIN_AUTHORIZE_URL",
         "MOMORAIN_OAUTH_URL",
-        "MOMORAIN_DELEGATED_PROVISION_URL",
-        "MOMORAIN_DELEGATE_TOKEN",
     ):
         if not _env(name):
             raise RuntimeError(f"host 模式必须配置 {name}")
+    _validate_delegation()
     if _env("MOMORAIN_CLIENT_TOKEN") == _env("MOMORAIN_DELEGATE_TOKEN"):
         raise RuntimeError("MOMORAIN_CLIENT_TOKEN 与 MOMORAIN_DELEGATE_TOKEN 必须是两个不同的凭证")
     if len(_env("MOMORAIN_CSRF_KEY")) < 32:
@@ -116,6 +145,84 @@ def validate_config() -> None:
     oauth = urlparse(_env("MOMORAIN_OAUTH_URL"))
     if oauth.scheme not in {"http", "https"} or not oauth.hostname or oauth.path not in {"", "/"}:
         raise RuntimeError("MOMORAIN_OAUTH_URL 是 user-login 内网端口的根地址，如 http://user-login:8100")
+
+
+def _validate_central() -> None:
+    origin = central_origin()
+    parsed = urlparse(origin)
+    if parsed.scheme != "https" and not (_dev() and parsed.scheme == "http"):
+        raise RuntimeError("central 模式的 MOMORAIN_PUBLIC_ORIGIN 必须是 https 主域（默认 https://momorain.com）")
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+        raise RuntimeError("MOMORAIN_PUBLIC_ORIGIN 只写 origin，如 https://momorain.com")
+    check = urlparse(_env("SESSION_AUTH_CHECK_URL"))
+    if check.scheme not in {"http", "https"} or not check.hostname or check.path != "/internal/auth/check" \
+            or check.query or check.fragment or check.username:
+        raise RuntimeError("central 模式必须把 SESSION_AUTH_CHECK_URL 设为 user-login 内网端口上的 /internal/auth/check")
+    if not _env("AUTH_SERVICE_TOKEN"):
+        raise RuntimeError("central 模式必须配置 AUTH_SERVICE_TOKEN（user-login INTERNAL_AUTH_CLIENTS 里登记的那个）")
+    _validate_delegation()
+    if _env("AUTH_SERVICE_TOKEN") == _env("MOMORAIN_DELEGATE_TOKEN"):
+        raise RuntimeError("AUTH_SERVICE_TOKEN 与 MOMORAIN_DELEGATE_TOKEN 必须是两个不同的凭证")
+
+
+# ── 中央会话（central 模式）──────────────────────────────────────────────
+
+CENTRAL_COOKIE = "__Host-momorain_session"
+DEV_CENTRAL_COOKIE = "momorain_dev_session"
+
+
+def central_cookie_name() -> str:
+    return DEV_CENTRAL_COOKIE if _dev() else CENTRAL_COOKIE
+
+
+def central_origin() -> str:
+    return os.environ.get("MOMORAIN_PUBLIC_ORIGIN", "https://momorain.com").rstrip("/")
+
+
+def central_origin_ok(origin: str) -> bool:
+    """central 模式的写请求和 WebSocket：Origin 必须给出且精确等于主域。
+
+    比旧 shared 模式严：那边缺 Origin 放行。客户子域对主域是"同站"，SameSite 拦不住它，
+    只能靠精确 Origin + 中央 CSRF 区分。
+    """
+    return bool(origin) and origin.rstrip("/") == central_origin()
+
+
+class CsrfRejected(HTTPException):
+    """中央说 CSRF 不对。单独一个类型：前端据 code=csrf_invalid 重新取 token 再试一次。
+
+    这个错误在路由执行之前就返回了，所以"重试"不会让任何写操作执行两次。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(403, "页面已过期，请刷新后重试")
+
+
+def central_check(token: str, *, write: bool, origin: str = "", csrf: str = "") -> dict[str, Any]:
+    """拿中央会话问 user-login 内网 /internal/auth/check。每次都问，不缓存。
+
+    write=True 时把浏览器的 Origin 和 X-CSRF-Token 原样交给中央判断（DeepTutor 自己算不出中央 CSRF）；
+    读请求和 WebSocket 用 read 模式，Origin 有就带上（中央会核对它在登记范围内）。
+    返回 user 字典；无效 401，CSRF 不对 CsrfRejected，Origin 不对 403，依赖故障 503。
+    """
+    if not _TOKEN_RE.fullmatch(token or ""):
+        raise HTTPException(401, "请先登录 momorain")
+    body = {"mode": "write" if write else "read", "session": token, "origin": origin}
+    if write:
+        body["csrf"] = csrf
+    status, data = _post(_env("SESSION_AUTH_CHECK_URL"), _env("AUTH_SERVICE_TOKEN"), body)
+    code = data.get("code")
+    if status == 401 and code == "session_invalid":
+        raise HTTPException(401, "请先登录 momorain")
+    if status == 403 and code == "csrf_invalid":
+        raise CsrfRejected()
+    if status == 403 and code == "origin_rejected":
+        raise HTTPException(403, "不允许跨站请求")
+    payload = data.get("data") or {}
+    user = payload.get("user") if isinstance(payload, dict) else None
+    if status != 200 or data.get("status") != "ok" or not isinstance(user, dict):
+        raise HTTPException(503, "登录服务暂时不可用，请稍后重试")
+    return user
 
 
 # ── Cookie ───────────────────────────────────────────────────────────────
@@ -289,8 +396,17 @@ def revoke(token: str) -> None:
         raise HTTPException(503, "登录服务暂时不可用，请稍后重试")
 
 
+def delegated_key(session: str) -> str:
+    """调模型用的 Bearer：``mdg1.<委托凭证>.<会话>``（central = 中央会话，host = 子会话）。
+
+    它不是一把存在数据库里的 Key：one-api 网关每次调用都拿里面的会话回 user-login 核对，
+    会话一撤销，这串字符立刻没用。所以每次调用时现拼，不缓存、不落盘、不进日志。
+    """
+    return f"mdg1.{_env('MOMORAIN_DELEGATE_TOKEN')}.{session}"
+
+
 def delegated_provision(token: str) -> tuple[int, dict[str, Any], float]:
-    """拿子会话去 one-api 的委托接口取模型凭证。返回 (状态码, 响应体, Retry-After)。"""
+    """拿会话去 one-api 的委托接口取模型元数据（不含 Key）。返回 (状态码, 响应体, Retry-After)。"""
     try:
         with httpx.Client(timeout=8, follow_redirects=False, trust_env=False) as client:
             response = client.post(
