@@ -123,7 +123,7 @@ one-api 侧登记（`models` 必填，只写 DeepTutor 真正要用的对话模�
 2. 中央 server 模式切换、旧 `Domain=.momorain.com` Cookie 清退完成后，才绑定 deptutur 公网域名。
 3. 切正式数据：先停原 `/deeptutor` 服务并做 SQLite online backup，再把 `deeptutor-data` 挂给新应用（同一时间只一个写入实例；卷锁也会拒绝第二个）。
    用户目录按 momorain userId 存放，两种形态下 userId 相同，旧会话和资料原样可读。
-4. 最后才把 `/deeptutor` 旧址改成跳转。回退：停新应用、把卷挂回原应用、重新部署原 `/deeptutor` 镜像。
+4. 最后才把 `/deeptutor` 旧址改成跳转。回退时停止新应用，按下方步骤将卷挂回 `/deeptutor` 并部署已验收的 `central` 模式镜像。
 
 ### 回退目标：支持中央新会话的 `/deeptutor` 镜像（评审阻塞项二）
 
@@ -182,7 +182,7 @@ one-api `MOMORAIN_DELEGATE_CLIENTS` 加 `{"clientId":"deeptutor-path","tokenSha2
   Traefik 自己的错误日志（`log.level` 默认 ERROR）不带请求 URL；**不要**把它调到 DEBUG，DEBUG 会打出请求细节。
 - 隔离环境验收（正常 + 故障各一次，四处日志都看）：
   1. 正常：完整跑一次登录（DeepTutor 独立主机版 + 微信/短信各一次）。
-  2. 故障：① 回调时让 DeepTutor 后端不可达（`supervisorctl stop backend` 后访问回调，nginx 返回 502）；
+  2. 故障：① 在隔离副本中，把回调 `location` 的 `proxy_pass` 临时指向未监听的本机端口，重新加载 nginx 后访问回调，确认返回 502。测试完恢复原配置；
      ② 回调时让 user-login 不可达（换码 503）；③ 访问 authorize 时客户端中途断开（`curl --max-time 0.01`）。
   3. 检查：`docker service logs <DeepTutor 服务> 2>&1`、`docker service logs <user-login 服务> 2>&1`、Traefik 容器日志
      （Dokploy → Web Server → Traefik → Logs）分别 `grep -E 'code=|state=|momorain_session=|session='`，都应为空；
